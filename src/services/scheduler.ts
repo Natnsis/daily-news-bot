@@ -3,7 +3,6 @@ import {
   findArticlesToPost,
   formatNewsMessage,
   formatNoNewsMessage,
-  normalizeSource,
 } from './newsService.js';
 import { DateTime } from 'luxon';
 import { Telegraf } from 'telegraf';
@@ -13,7 +12,6 @@ interface StoredChannelConfig {
   id: string;
   name: string | null;
   ownerId: bigint;
-  source?: string | null;
   categories: string[];
   sentArticleUrls?: string[];
   scheduledTimes: string[];
@@ -46,8 +44,7 @@ export function startScheduler(bot: Telegraf<any>) {
       } = channel;
       const localNow = now.setZone(timezone || 'UTC');
       const timeStr = localNow.toFormat('HH:mm');
-      const source = normalizeSource(channel.source);
-      
+
       // 1. Daily Random Time Generation
       // If random is enabled and we haven't generated times yet today (or they are empty)
       let currentScheduledTimes = [...scheduledTimes];
@@ -76,15 +73,13 @@ export function startScheduler(bot: Telegraf<any>) {
 
         console.log(`Posting news to channel ${id} at ${timeStr}`);
         
-        const availableCategories =
-          source === 'devto' ? ['technology'] : categories.length > 0 ? categories : ['general'];
+        const availableCategories = categories.length > 0 ? categories : ['general'];
         const category =
           availableCategories[Math.floor(Math.random() * availableCategories.length)] ||
           'general';
-        
+
         try {
           const articles = await findArticlesToPost(
-            source,
             category,
             sentArticleUrls ?? [],
           );
@@ -92,14 +87,14 @@ export function startScheduler(bot: Telegraf<any>) {
           if (articles.length === 0) {
             await bot.telegram.sendMessage(
               channel.ownerId.toString(),
-              formatNoNewsMessage(source, category, channel.name ?? channel.id),
+              formatNoNewsMessage(category, channel.name ?? channel.id),
             ).catch((dmError: any) => {
               console.error(`Failed to send no-news DM to owner ${channel.ownerId}:`, dmError.message);
             });
             continue;
           }
 
-          const message = formatNewsMessage(articles, category, source);
+          const message = formatNewsMessage(articles, category);
           
           await bot.telegram.sendMessage(id, message, { 
             link_preview_options: { is_disabled: true }

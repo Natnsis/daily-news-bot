@@ -6,10 +6,12 @@ import {
   findArticlesToPost,
   formatNewsMessage,
   formatNoNewsMessage,
+  formatPreviewDigest,
   getAvailableCategories,
-  normalizeSource,
-  type NewsSource,
+  getCategoryEmoji,
+  getCategoryLabel,
 } from "./services/newsService.js";
+import { DateTime } from "luxon";
 
 dotenv.config();
 
@@ -19,14 +21,12 @@ const bot = new Telegraf<Context>(process.env.TELEGRAM_BOT_TOKEN!);
 interface SetupState {
   step:
     | "AWAITING_CHANNEL"
-    | "AWAITING_SOURCE"
     | "AWAITING_CATEGORIES"
     | "AWAITING_TIMING_TYPE"
     | "AWAITING_SPECIFIC_TIMES"
     | "AWAITING_FREQUENCY";
   channelId?: string;
   channelName?: string;
-  source?: NewsSource;
   categories: string[];
   isRandom?: boolean;
   scheduledTimes: string[];
@@ -37,7 +37,6 @@ interface StoredChannelConfig {
   id: string;
   name: string | null;
   ownerId: bigint;
-  source?: string | null;
   categories: string[];
   sentArticleUrls?: string[];
   scheduledTimes: string[];
@@ -53,22 +52,14 @@ interface StoredChannelConfig {
 
 const userStates = new Map<number, SetupState>();
 
-function getSourceLabel(source: NewsSource): string {
-  return source === "devto" ? "DEV Community" : "NewsAPI";
-}
-
-function getConfiguredCategories(source: NewsSource, categories: string[]): string[] {
-  if (source === "devto") {
-    return ["technology"];
-  }
-
-  const allowed = new Set(getAvailableCategories(source));
+function getConfiguredCategories(categories: string[]): string[] {
+  const allowed = new Set(getAvailableCategories());
   const filtered = categories.filter((category) => allowed.has(category));
   return filtered.length > 0 ? filtered : ["general"];
 }
 
-function selectCategory(source: NewsSource, categories: string[]): string {
-  const configuredCategories = getConfiguredCategories(source, categories);
+function selectCategory(categories: string[]): string {
+  const configuredCategories = getConfiguredCategories(categories);
   return (
     configuredCategories[
       Math.floor(Math.random() * configuredCategories.length)
@@ -76,28 +67,11 @@ function selectCategory(source: NewsSource, categories: string[]): string {
   );
 }
 
-function buildSourceKeyboard(selectedSource?: NewsSource) {
-  return Markup.inlineKeyboard([
-    [
-      Markup.button.callback(
-        `${selectedSource === "newsapi" ? "✅ " : ""}NewsAPI`,
-        "setup_source_newsapi",
-      ),
-    ],
-    [
-      Markup.button.callback(
-        `${selectedSource === "devto" ? "✅ " : ""}DEV Community`,
-        "setup_source_devto",
-      ),
-    ],
-  ]);
-}
-
-function buildCategoryKeyboard(source: NewsSource, selectedCategories: string[]) {
-  const buttons = getAvailableCategories(source).map((category) => {
+function buildCategoryKeyboard(selectedCategories: string[]) {
+  const buttons = getAvailableCategories().map((category) => {
     const isSelected = selectedCategories.includes(category);
     return Markup.button.callback(
-      `${isSelected ? "✅ " : ""}${category}`,
+      `${isSelected ? "✅ " : ""}${getCategoryEmoji(category)} ${getCategoryLabel(category)}`,
       `setup_toggle_${category}`,
     );
   });
@@ -113,11 +87,90 @@ function buildCategoryKeyboard(source: NewsSource, selectedCategories: string[])
   return Markup.inlineKeyboard(rows);
 }
 
+const HELP_TEXT =
+  "🤖 **Daily News Bot**\n\n" +
+  "I post 💻 Technology and 🌍 World news to your Telegram channels on a schedule you control — set it up once and forget about it.\n\n" +
+  "**Commands**\n" +
+  "/setup — register a new channel (forward a message from it, or send its @username)\n" +
+  "/config — manage your channels (categories, timing, pause/resume, delete)\n" +
+  "/test — live preview of Technology + World news (doesn't touch your channels)\n" +
+  "/status — quick health check across all your channels\n" +
+  "/cancel — cancel whatever setup step you're in\n" +
+  "/help — show this message\n\n" +
+  "**How to add a channel**\n" +
+  "1. Add me to your channel as an **administrator**\n" +
+  "2. Send /setup here, then forward any message from that channel\n" +
+  "3. Pick categories and a posting schedule\n\n" +
+  "I check the schedule every minute and post automatically — no manual triggering needed.";
+
 // Welcome message
 bot.start((ctx) => {
-  ctx.reply(
-    "👋 Welcome to the Daily News Bot!\n\nI can post news updates to your channels at scheduled times.\n\nType /setup to start configuring a new channel. \nType /config to manage your channels.",
+  ctx.reply(HELP_TEXT, { parse_mode: "Markdown" });
+});
+
+bot.help((ctx) => {
+  ctx.reply(HELP_TEXT, { parse_mode: "Markdown" });
+});
+
+bot.command("cancel", (ctx) => {
+  const userId = ctx.from.id;
+  if (userStates.delete(userId)) {
+    ctx.reply("❌ Setup cancelled.");
+  } else {
+    ctx.reply("Nothing to cancel.");
+  }
+});
+
+// Live preview of the news pipeline — no DB, no saved channels involved.
+bot.command("test", async (ctx) => {
+  await ctx.reply(
+    "🧪 Pulling a live preview from NewsAPI... this does not touch any of your saved channels.",
   );
+
+  try {
+    const [technology, general] = await Promise.all([
+      findArticlesToPost("technology", [], 2),
+      findArticlesToPost("general", [], 2),
+    ]);
+
+    if (technology.length === 0 && general.length === 0) {
+      return ctx.reply(
+        "⚠️ NewsAPI returned no articles just now. Double-check NEWS_API_KEY, or try again shortly.",
+      );
+    }
+
+    const digest = formatPreviewDigest({ technology, general });
+    await ctx.reply(digest, {
+      parse_mode: "Markdown",
+      link_preview_options: { is_disabled: true },
+    });
+  } catch (err: any) {
+    await ctx.reply(`❌ Preview failed: ${err.message}`);
+  }
+});
+
+bot.command("status", async (ctx) => {
+  const userId = ctx.from.id;
+  const configs = (await prisma.channelConfig.findMany({
+    where: { ownerId: BigInt(userId) },
+  })) as StoredChannelConfig[];
+
+  if (configs.length === 0) {
+    return ctx.reply("No channels configured yet. Use /setup to add one.");
+  }
+
+  const lines = ["📊 **Status Overview**", ""];
+  for (const config of configs) {
+    lines.push(
+      `📺 **${config.name ?? config.id}** — ${config.isActive ? "✅ Active" : "⏸ Paused"}`,
+      `   Categories: ${config.categories.map(getCategoryLabel).join(", ")}`,
+      `   Next post: ${getNextRunLabel(config)}`,
+      `   Last posted: ${config.lastPostedAt ? DateTime.fromJSDate(config.lastPostedAt).setZone(config.timezone || "UTC").toFormat("yyyy-MM-dd HH:mm") : "never"}`,
+      "",
+    );
+  }
+
+  ctx.reply(lines.join("\n"), { parse_mode: "Markdown" });
 });
 
 // Setup command
@@ -157,27 +210,56 @@ bot.command("config", async (ctx) => {
 
 bot.action(/manage_(.+)/, async (ctx) => {
   const channelId = (ctx.match as any)[1];
+  return manageChannelPanel(ctx, channelId);
+});
+
+bot.action(/pause_(.+)/, async (ctx) => {
+  const channelId = (ctx.match as any)[1];
+  await prisma.channelConfig.update({
+    where: { id: channelId },
+    data: { isActive: false },
+  });
+  await ctx.answerCbQuery("⏸ Posting paused.");
+  return manageChannelPanel(ctx, channelId);
+});
+
+bot.action(/resume_(.+)/, async (ctx) => {
+  const channelId = (ctx.match as any)[1];
+  await prisma.channelConfig.update({
+    where: { id: channelId },
+    data: { isActive: true },
+  });
+  await ctx.answerCbQuery("▶️ Posting resumed.");
+  return manageChannelPanel(ctx, channelId);
+});
+
+async function manageChannelPanel(ctx: Context, channelId: string) {
   const config = (await prisma.channelConfig.findUnique({
     where: { id: channelId },
   })) as StoredChannelConfig | null;
   if (!config) {
-    return ctx.answerCbQuery("Config not found.");
+    return ctx.reply("Config not found.");
   }
 
   const message =
     `⚙️ **Managing: ${config.name ?? config.id}**\n\n` +
-    `Source: ${getSourceLabel(normalizeSource(config.source))}\n` +
-    `Categories: ${config.categories.join(", ")}\n` +
+    `Categories: ${config.categories.map(getCategoryLabel).join(", ")}\n` +
     `Timing: ${config.isRandom ? "🎲 Random" : "🕒 " + config.scheduledTimes.join(", ")}\n` +
     `Frequency: ${config.postsPerDay} per day\n` +
-    `Status: ${config.isActive ? "✅ Active" : "❌ Inactive"}`;
+    `Next post: ${getNextRunLabel(config)}\n` +
+    `Status: ${config.isActive ? "✅ Active" : "⏸ Paused"}`;
 
-  ctx.editMessageText(message, {
+  return ctx.editMessageText(message, {
     parse_mode: "Markdown",
     ...Markup.inlineKeyboard([
-      [Markup.button.callback("📰 Change Source", `edit_source_${channelId}`)],
+      [Markup.button.callback("📢 Post Now", `trigger_post_${channelId}`)],
       [Markup.button.callback("📂 Change Categories", `edit_cat_${channelId}`)],
       [Markup.button.callback("⏰ Change Timing", `edit_time_${channelId}`)],
+      [
+        config.isActive
+          ? Markup.button.callback("⏸ Pause Posting", `pause_${channelId}`)
+          : Markup.button.callback("▶️ Resume Posting", `resume_${channelId}`),
+      ],
       [
         Markup.button.callback(
           "🗑 Delete Config",
@@ -187,7 +269,27 @@ bot.action(/manage_(.+)/, async (ctx) => {
       [Markup.button.callback("⬅️ Back to List", "config")],
     ]),
   });
-});
+}
+
+function getNextRunLabel(config: StoredChannelConfig): string {
+  if (!config.isActive) return "—";
+  if (config.isRandom) return "🎲 randomly generated each day";
+  if (config.scheduledTimes.length === 0) return "not scheduled yet";
+
+  const now = DateTime.now().setZone(config.timezone || "UTC");
+  const todayTimes = config.scheduledTimes
+    .map((t) => {
+      const [h, m] = t.split(":").map(Number);
+      return now.set({ hour: h, minute: m, second: 0, millisecond: 0 });
+    })
+    .sort((a, b) => a.toMillis() - b.toMillis());
+
+  const upcoming = todayTimes.find((t) => t > now);
+  const next = upcoming ?? todayTimes[0]?.plus({ days: 1 });
+  if (!next) return "not scheduled yet";
+
+  return `🕒 ${next.toFormat("HH:mm")} ${config.timezone} (${next.toRelative()})`;
+}
 
 bot.action(/confirm_delete_(.+)/, async (ctx) => {
   const channelId = (ctx.match as any)[1];
@@ -214,21 +316,12 @@ bot.action(/edit_cat_(.+)/, async (ctx) => {
   })) as StoredChannelConfig | null;
   if (!config) return;
 
-  const source = normalizeSource(config.source);
-  if (source === "devto") {
-    await ctx.answerCbQuery(
-      "DEV Community posts are technology-only. Change source to unlock other categories.",
-    );
-    return;
-  }
-
   const userId = ctx.from!.id;
   userStates.set(userId, {
     step: "AWAITING_CATEGORIES",
     channelId: config.id,
     channelName: config.name ?? config.id,
-    source,
-    categories: getConfiguredCategories(source, config.categories),
+    categories: getConfiguredCategories(config.categories),
     scheduledTimes: config.scheduledTimes,
     postsPerDay: config.postsPerDay,
     isRandom: config.isRandom,
@@ -236,33 +329,7 @@ bot.action(/edit_cat_(.+)/, async (ctx) => {
 
   await ctx.editMessageText(
     "Select news categories:",
-    buildCategoryKeyboard(source, getConfiguredCategories(source, config.categories)),
-  );
-});
-
-bot.action(/edit_source_(.+)/, async (ctx) => {
-  const channelId = (ctx.match as any)[1];
-  const config = (await prisma.channelConfig.findUnique({
-    where: { id: channelId },
-  })) as StoredChannelConfig | null;
-  if (!config) return;
-
-  const userId = ctx.from!.id;
-  const source = normalizeSource(config.source);
-  userStates.set(userId, {
-    step: "AWAITING_SOURCE",
-    channelId: config.id,
-    channelName: config.name ?? config.id,
-    source,
-    categories: getConfiguredCategories(source, config.categories),
-    scheduledTimes: config.scheduledTimes,
-    postsPerDay: config.postsPerDay,
-    isRandom: config.isRandom,
-  });
-
-  await ctx.editMessageText(
-    "Choose the news source for this channel:",
-    buildSourceKeyboard(source),
+    buildCategoryKeyboard(getConfiguredCategories(config.categories)),
   );
 });
 
@@ -273,16 +340,12 @@ bot.action(/edit_time_(.+)/, async (ctx) => {
   })) as StoredChannelConfig | null;
   if (!config) return;
 
-  if (!config) return;
-
   const userId = ctx.from!.id;
-  const source = normalizeSource(config.source);
   userStates.set(userId, {
     step: "AWAITING_TIMING_TYPE",
     channelId: config.id,
     channelName: config.name ?? config.id,
-    source,
-    categories: getConfiguredCategories(source, config.categories),
+    categories: getConfiguredCategories(config.categories),
     scheduledTimes: config.scheduledTimes,
     postsPerDay: config.postsPerDay,
     isRandom: config.isRandom,
@@ -332,39 +395,6 @@ bot.action("setup_new", async (ctx) => {
   );
 });
 
-// Test command to send news instantly
-bot.command("test", async (ctx) => {
-  const userId = ctx.from.id;
-  const configs = await prisma.channelConfig.findMany({
-    where: { ownerId: BigInt(userId) },
-  });
-
-  if (configs.length === 0) {
-    return ctx.reply("No channels configured. Use /setup first.");
-  }
-
-  if (configs.length === 1) {
-    const config = configs[0];
-    if (!config) return;
-    await ctx.reply(`🚀 Sending an instant news post to **${config.name ?? config.id}**...`, {
-      parse_mode: "Markdown",
-    });
-    return triggerNewsPost(ctx, config.id);
-  }
-
-  const buttons = configs.map((c) => [
-    Markup.button.callback(`📢 Test ${c.name || c.id}`, `trigger_post_${c.id}`),
-  ]);
-
-  ctx.reply(
-    "🧪 **Instant Test Post**\nSelect a channel to send sample news now:",
-    {
-      parse_mode: "Markdown",
-      ...Markup.inlineKeyboard(buttons),
-    },
-  );
-});
-
 async function triggerNewsPost(ctx: Context, channelId: string) {
   const config = (await prisma.channelConfig.findUnique({
     where: { id: channelId },
@@ -373,20 +403,11 @@ async function triggerNewsPost(ctx: Context, channelId: string) {
     return ctx.reply("❌ Configuration not found.");
   }
 
-  const source = normalizeSource(config.source);
-  const category = selectCategory(source, config.categories);
-  const articles = await findArticlesToPost(
-    source,
-    category,
-    config.sentArticleUrls ?? [],
-  );
+  const category = selectCategory(config.categories);
+  const articles = await findArticlesToPost(category, config.sentArticleUrls ?? []);
 
   if (articles.length === 0) {
-    const noNewsMessage = formatNoNewsMessage(
-      source,
-      category,
-      config.name ?? config.id,
-    );
+    const noNewsMessage = formatNoNewsMessage(category, config.name ?? config.id);
     if (ctx.callbackQuery) {
       await ctx.answerCbQuery("No news found. Nothing was posted.");
     }
@@ -394,14 +415,14 @@ async function triggerNewsPost(ctx: Context, channelId: string) {
     return;
   }
 
-  const message = formatNewsMessage(articles, category, source);
+  const message = formatNewsMessage(articles, category);
 
   try {
     await ctx.telegram.sendMessage(channelId, message, {
       link_preview_options: { is_disabled: true },
     });
 
-    await (prisma.channelConfig as any).update({
+    await prisma.channelConfig.update({
       where: { id: channelId },
       data: {
         lastPostedAt: new Date(),
@@ -414,7 +435,7 @@ async function triggerNewsPost(ctx: Context, channelId: string) {
     if (ctx.callbackQuery) {
       await ctx.answerCbQuery("News posted!");
     }
-    await ctx.reply(`Posted ${articles.length} story${articles.length === 1 ? "" : "ies"} to ${config.name ?? config.id}.`);
+    await ctx.reply(`Posted ${articles.length} stor${articles.length === 1 ? "y" : "ies"} to ${config.name ?? config.id}.`);
   } catch (err: any) {
     const errorMsg = `❌ Failed to post news: ${err.message}`;
     if (ctx.callbackQuery) {
@@ -431,8 +452,12 @@ bot.action(/trigger_post_(.+)/, async (ctx) => {
   }
 });
 
-// Handle text and forwarded messages for channel identification
-bot.on(["text", "forward_date"], async (ctx) => {
+// Handle every incoming message while a user is mid-setup. Using the generic
+// "message" filter (rather than sub-type filters like "forward_date") keeps
+// this working regardless of which forward-related fields Telegram's Bot API
+// populates on a given message (forward_origin replaced the older
+// forward_from_chat/forward_date fields).
+bot.on("message", async (ctx) => {
   const userId = ctx.from?.id;
   if (!userId) return;
   const state = userStates.get(userId);
@@ -445,11 +470,14 @@ bot.on(["text", "forward_date"], async (ctx) => {
     const msg = ctx.message as any;
     if (!msg) return;
 
-    if (msg.forward_from_chat) {
-      const chat = msg.forward_from_chat;
-      if (chat.type === "channel") {
-        channelId = chat.id.toString();
-        channelName = chat.title || chat.id.toString();
+    const forwardedChat =
+      (msg.forward_origin?.type === "channel" && msg.forward_origin.chat) ||
+      msg.forward_from_chat;
+
+    if (forwardedChat) {
+      if (forwardedChat.type === "channel") {
+        channelId = forwardedChat.id.toString();
+        channelName = forwardedChat.title || forwardedChat.id.toString();
       }
     } else if (msg.text) {
       const text = msg.text;
@@ -461,7 +489,7 @@ bot.on(["text", "forward_date"], async (ctx) => {
         }
       } catch (err) {
         return ctx.reply(
-          "❌ Could not find that channel. Make sure it\'s public and I am added to it.",
+          "❌ Could not find that channel. Make sure it's public and I am added to it.",
         );
       }
     }
@@ -508,18 +536,22 @@ bot.on(["text", "forward_date"], async (ctx) => {
 
       state.channelId = channelId;
       state.channelName = channelName || channelId;
-      state.step = "AWAITING_SOURCE";
+      state.step = "AWAITING_CATEGORIES";
 
       ctx.reply(
-        `✅ Found channel: **${channelName || channelId}**\n\nChoose which source to use for this channel:`,
+        `✅ Found channel: **${channelName || channelId}**\n\nSelect news categories:`,
         {
           parse_mode: "Markdown",
-          ...buildSourceKeyboard(state.source),
+          ...buildCategoryKeyboard(state.categories),
         },
+      );
+    } else if (msg.text) {
+      ctx.reply(
+        "❌ That doesn't seem to be a channel. Please forward a message from a channel or send a username.",
       );
     } else {
       ctx.reply(
-        "❌ That doesn't seem to be a channel. Please forward a message from a channel or send a username.",
+        "❌ I couldn't read a channel from that. Please forward a message from a channel, or send its @username as text.",
       );
     }
   } else if (state.step === "AWAITING_SPECIFIC_TIMES") {
@@ -582,44 +614,6 @@ bot.on(["text", "forward_date"], async (ctx) => {
   }
 });
 
-// Handle Category Toggles
-bot.action(/setup_source_(newsapi|devto)/, async (ctx) => {
-  const userId = ctx.from?.id;
-  if (!userId) return ctx.answerCbQuery();
-
-  const state = userStates.get(userId);
-  if (!state || !state.channelId) {
-    return ctx.answerCbQuery();
-  }
-
-  const source = ((ctx.match as RegExpExecArray)[1] ?? "newsapi") as NewsSource;
-  state.source = source;
-
-  if (source === "devto") {
-    state.categories = ["technology"];
-    state.step = "AWAITING_TIMING_TYPE";
-    await ctx.editMessageText(
-      "DEV Community selected.\n\nThis source is technology-focused, so the category is locked to `technology`.\n\nHow would you like the posts to be timed?",
-      {
-        parse_mode: "Markdown",
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback("🕒 Specific Times", "timing_specific")],
-          [Markup.button.callback("🎲 Random Times", "timing_random")],
-        ]),
-      },
-    );
-    return ctx.answerCbQuery("DEV Community selected.");
-  }
-
-  state.categories = getConfiguredCategories(source, state.categories);
-  state.step = "AWAITING_CATEGORIES";
-  await ctx.editMessageText(
-    `Source selected: ${getSourceLabel(source)}\n\nSelect the news categories for this channel:`,
-    buildCategoryKeyboard(source, state.categories),
-  );
-  return ctx.answerCbQuery("NewsAPI selected.");
-});
-
 bot.action(/setup_toggle_(.+)/, async (ctx) => {
   const userId = ctx.from?.id;
   const state = userStates.get(userId);
@@ -627,9 +621,8 @@ bot.action(/setup_toggle_(.+)/, async (ctx) => {
     return ctx.answerCbQuery();
 
   const category = (ctx.match as any)[1];
-  const source = state.source ?? "newsapi";
-  if (!getAvailableCategories(source).includes(category)) {
-    return ctx.answerCbQuery("That category is not available for this source.");
+  if (!getAvailableCategories().includes(category)) {
+    return ctx.answerCbQuery("That category is not available.");
   }
 
   if (state.categories.includes(category)) {
@@ -639,8 +632,8 @@ bot.action(/setup_toggle_(.+)/, async (ctx) => {
   }
 
   await ctx.editMessageText(
-    `Selected: ${state.categories.join(", ") || "None"}\n\nSelect news categories:`,
-    buildCategoryKeyboard(source, state.categories),
+    `Selected: ${state.categories.map(getCategoryLabel).join(", ") || "None"}\n\nSelect news categories:`,
+    buildCategoryKeyboard(state.categories),
   );
   ctx.answerCbQuery();
 });
@@ -652,7 +645,7 @@ bot.action("setup_categories_done", async (ctx) => {
   if (!state || state.categories.length === 0)
     return ctx.answerCbQuery("Select at least one category!");
 
-  state.categories = getConfiguredCategories(state.source ?? "newsapi", state.categories);
+  state.categories = getConfiguredCategories(state.categories);
 
   state.step = "AWAITING_TIMING_TYPE";
   await ctx.editMessageText(
@@ -696,16 +689,14 @@ async function saveConfiguration(
   const channelId = state.channelId;
   if (!channelId) return;
 
-  const source = state.source ?? "newsapi";
-  const categories = getConfiguredCategories(source, state.categories);
+  const categories = getConfiguredCategories(state.categories);
 
   try {
-    await (prisma.channelConfig as any).upsert({
+    await prisma.channelConfig.upsert({
       where: { id: channelId },
       update: {
         name: state.channelName ?? null,
         ownerId: BigInt(userId),
-        source,
         categories,
         scheduledTimes: state.scheduledTimes,
         postsPerDay: state.postsPerDay,
@@ -717,7 +708,6 @@ async function saveConfiguration(
         id: channelId,
         name: state.channelName ?? null,
         ownerId: BigInt(userId),
-        source,
         categories,
         scheduledTimes: state.scheduledTimes,
         postsPerDay: state.postsPerDay,
@@ -728,7 +718,7 @@ async function saveConfiguration(
 
     userStates.delete(userId);
     await ctx.reply(
-      `🎉 **Configuration saved!**\n\nChannel: ${state.channelName}\nSource: ${getSourceLabel(source)}\nCategories: ${categories.join(", ")}\nTiming: ${state.isRandom ? "Randomly" : state.scheduledTimes.join(", ")} (${state.postsPerDay} per day)\n\nI will start posting news shortly!`,
+      `🎉 **Configuration saved!**\n\nChannel: ${state.channelName}\nCategories: ${categories.map(getCategoryLabel).join(", ")}\nTiming: ${state.isRandom ? "Randomly" : state.scheduledTimes.join(", ")} (${state.postsPerDay} per day)\n\nI will start posting news automatically — nothing else to do.`,
       {
         parse_mode: "Markdown",
         ...Markup.inlineKeyboard([
@@ -741,8 +731,7 @@ async function saveConfiguration(
     console.error("Save failed:", err);
     const errorMessage = String(err?.message ?? "");
     const isPrismaSchemaMismatch =
-      errorMessage.includes("Unknown argument `source`") ||
-      errorMessage.includes("Unknown argument `sentArticleUrls`") ||
+      errorMessage.includes("Unknown argument") ||
       errorMessage.includes("column") ||
       errorMessage.includes("does not exist");
 
@@ -758,6 +747,11 @@ async function saveConfiguration(
   }
 }
 
+// Global error handler so a single failing update can't crash the process
+bot.catch((err, ctx) => {
+  console.error(`Unhandled error for update ${ctx.updateType}:`, err);
+  ctx.reply("⚠️ Something went wrong handling that. Please try again.").catch(() => {});
+});
 
 export function launchBot() {
   console.log("Attempting to launch Telegram bot...");
