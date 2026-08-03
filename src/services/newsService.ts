@@ -146,6 +146,12 @@ export function formatNewsMessage(articles: Article[], category: string): string
   return lines.join("\n").trim();
 }
 
+// Escapes legacy Telegram Markdown entity characters so untrusted text
+// (article titles/URLs from NewsAPI) can't break parse_mode: "Markdown".
+function escapeMarkdown(value: string): string {
+  return value.replace(/([_*`[])/g, "\\$1");
+}
+
 // Used by /test: a quick, DB-free sanity check of the news pipeline.
 export function formatPreviewDigest(byCategory: Record<string, Article[]>): string {
   const lines = ["🧪 **Live preview** (not posted to any channel)", ""];
@@ -159,8 +165,8 @@ export function formatPreviewDigest(byCategory: Record<string, Article[]>): stri
       lines.push("   No articles available right now.");
     } else {
       articles.forEach((article, index) => {
-        lines.push(`   ${index + 1}. ${article.title}`);
-        lines.push(`      ${article.url}`);
+        lines.push(`   ${index + 1}. ${escapeMarkdown(article.title)}`);
+        lines.push(`      ${escapeMarkdown(article.url)}`);
       });
     }
     lines.push("");

@@ -7,6 +7,7 @@ import {
 import { DateTime } from 'luxon';
 import { Telegraf } from 'telegraf';
 import { prisma } from '../lib/prisma.js';
+import { formatBugReport } from '../lib/errorReport.js';
 
 interface StoredChannelConfig {
   id: string;
@@ -109,8 +110,16 @@ export function startScheduler(bot: Telegraf<any>) {
               ].slice(-200),
             }
           });
-        } catch (err: any) {
-          console.error(`Failed to post to channel ${id}:`, err.message);
+        } catch (err) {
+          console.error(`Failed to post to channel ${id}:`, err);
+          await bot.telegram
+            .sendMessage(
+              channel.ownerId.toString(),
+              formatBugReport(`cron:post ${channel.name ?? id}`, err),
+            )
+            .catch((dmError: any) => {
+              console.error(`Failed to send bug report DM to owner ${channel.ownerId}:`, dmError.message);
+            });
         }
       }
     }

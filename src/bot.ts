@@ -12,6 +12,7 @@ import {
   getCategoryLabel,
 } from "./services/newsService.js";
 import { DateTime } from "luxon";
+import { formatBugReport } from "./lib/errorReport.js";
 
 dotenv.config();
 
@@ -144,8 +145,9 @@ bot.command("test", async (ctx) => {
       parse_mode: "Markdown",
       link_preview_options: { is_disabled: true },
     });
-  } catch (err: any) {
-    await ctx.reply(`❌ Preview failed: ${err.message}`);
+  } catch (err) {
+    console.error("Preview failed:", err);
+    await ctx.reply(formatBugReport("/test", err));
   }
 });
 
@@ -743,14 +745,18 @@ async function saveConfiguration(
       return;
     }
 
-    await ctx.reply(`❌ Failed to save configuration: ${errorMessage}`);
+    await ctx.reply(formatBugReport("setup:save", err));
   }
 }
 
 // Global error handler so a single failing update can't crash the process
 bot.catch((err, ctx) => {
+  const scope =
+    (ctx.message as any)?.text?.split(" ")[0] ??
+    (ctx.callbackQuery as any)?.data ??
+    ctx.updateType;
   console.error(`Unhandled error for update ${ctx.updateType}:`, err);
-  ctx.reply("⚠️ Something went wrong handling that. Please try again.").catch(() => {});
+  ctx.reply(formatBugReport(scope, err)).catch(() => {});
 });
 
 export function launchBot() {
