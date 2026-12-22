@@ -5,7 +5,9 @@ import { launchBot } from "./bot.js";
 dotenv.config();
 
 const app = express();
-const port = process.env.PORT || 3000;
+const port = Number(process.env.PORT) || 3000;
+// Set HOST=127.0.0.1 to keep the health check private (e.g. on a VPS).
+const host = process.env.HOST || "0.0.0.0";
 
 app.use(express.json());
 
@@ -26,8 +28,8 @@ app.get("/", (req: Request, res: Response) => {
 });
 
 // Start Express server
-const server = app.listen(port, () => {
-  console.log(`Server is running on port ${port}`);
+const server = app.listen(port, host, () => {
+  console.log(`Server is running on ${host}:${port}`);
 
   // Launch the Telegram bot
   launchBot();

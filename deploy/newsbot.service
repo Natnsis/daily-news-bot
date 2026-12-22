@@ -1,0 +1,21 @@
+[Unit]
+Description=Daily News Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=newsbot
+Group=newsbot
+WorkingDirectory=/opt/newsbot/app
+Environment=NODE_ENV=production HOST=127.0.0.1 PORT=3020
+ExecStart=/opt/newsbot/node/bin/node dist/index.js
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
