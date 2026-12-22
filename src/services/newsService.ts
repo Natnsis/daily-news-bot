@@ -10,6 +10,17 @@ const API_KEY = process.env.NEWS_API_KEY;
 export const CATEGORIES = ["technology", "general"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
+// NewsAPI's own category labels are unreliable (cricket under "technology", NFL
+// under "general"), so each category is a fixed list of outlets instead.
+const CATEGORY_SOURCES: Record<Category, string> = {
+  technology: "techcrunch,the-verge,wired",
+  general: "bbc-news,al-jazeera-english",
+};
+const MAX_ARTICLE_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+const UNWANTED_TITLE =
+  /gift guide|\bgifts\b|best .*deals|\$\d+ off|on[- ]sale|newspaper headlines/i;
+const UNWANTED_URL = /\/sports?\//i;
+
 export interface Article {
   title: string;
   description: string;
@@ -18,37 +29,40 @@ export interface Article {
   publishedAt: string;
 }
 
-export interface FetchArticlesOptions {
-  category?: string;
-  page?: number;
-  pageSize?: number;
-}
-
 export async function findArticlesToPost(
   category: string,
   sentArticleUrls: string[],
-  desiredCount = 5,
+  desiredCount = 3,
 ): Promise<Article[]> {
-  const sentUrlSet = new Set(sentArticleUrls);
-  const selected: Article[] = [];
+  const seenUrls = new Set(sentArticleUrls);
+  const bySource = new Map<string, Article[]>();
 
-  for (let page = 1; page <= 3 && selected.length < desiredCount; page += 1) {
-    const batch = await fetchTopHeadlines(category, "us", 10, page);
-
-    for (const article of batch) {
-      if (sentUrlSet.has(article.url)) {
-        continue;
-      }
-
-      sentUrlSet.add(article.url);
-      selected.push(article);
-
-      if (selected.length >= desiredCount) {
-        break;
-      }
+  for (const article of await fetchTopHeadlines(category)) {
+    const age = Date.now() - Date.parse(article.publishedAt);
+    if (
+      seenUrls.has(article.url) ||
+      !(age <= MAX_ARTICLE_AGE_MS) ||
+      UNWANTED_TITLE.test(article.title) ||
+      UNWANTED_URL.test(article.url)
+    ) {
+      continue;
     }
+    seenUrls.add(article.url);
+    bySource.set(article.source, [
+      ...(bySource.get(article.source) ?? []),
+      article,
+    ]);
   }
 
+  // Take turns between outlets so one prolific source can't fill the post.
+  const selected: Article[] = [];
+  const queues = [...bySource.values()];
+  while (selected.length < desiredCount && queues.some((q) => q.length > 0)) {
+    for (const queue of queues) {
+      const article = queue.shift();
+      if (article && selected.length < desiredCount) selected.push(article);
+    }
+  }
   return selected;
 }
 
@@ -61,7 +75,9 @@ function trimText(value: string, maxLength: number): string {
     return value;
   }
 
-  return `${value.slice(0, maxLength - 3).trimEnd()}...`;
+  const cut = value.slice(0, maxLength - 1);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${cut.slice(0, lastSpace > 0 ? lastSpace : cut.length)}…`;
 }
 
 export function getAvailableCategories(): string[] {
@@ -79,17 +95,13 @@ export function getCategoryEmoji(category: string): string {
 
 export async function fetchTopHeadlines(
   category = "general",
-  country = "us",
-  pageSize = 10,
-  page = 1,
 ): Promise<Article[]> {
   try {
     const response = await axios.get(`${NEWS_API_BASE_URL}/top-headlines`, {
       params: {
-        category,
-        country,
-        page,
-        pageSize,
+        sources:
+          CATEGORY_SOURCES[category as Category] ?? CATEGORY_SOURCES.general,
+        pageSize: 100,
         apiKey: API_KEY,
       },
     });
@@ -128,49 +140,53 @@ export function formatNoNewsMessage(category: string, channelName: string): stri
   return `Nothing was posted to ${channelName} because NewsAPI had no unsent ${getCategoryLabel(category)} stories available right now.`;
 }
 
+// Article text is untrusted, so escape it for parse_mode: "HTML".
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// Opening lines, rotated so posts read like the channel owner wrote them.
+const INTROS: Record<Category, string[]> = {
+  technology: [
+    "Some tech stories worth a read 👇",
+    "What's going on in tech right now:",
+    "A few things in tech that caught my eye:",
+    "Catching up on tech? Start here 👇",
+  ],
+  general: [
+    "What's happening around the world 👇",
+    "A few world stories worth knowing about:",
+    "Around the world right now:",
+    "Some world news to catch up on 👇",
+  ],
+};
+
+// Returns Telegram HTML: send it with parse_mode "HTML".
 export function formatNewsMessage(articles: Article[], category: string): string {
-  const headerCategory = getCategoryLabel(category);
-  const emoji = getCategoryEmoji(category);
-  const lines = [`${emoji} Daily ${headerCategory} Update`, "Source: NewsAPI", ""];
+  const intros = INTROS[category as Category] ?? INTROS.general;
+  const intro = intros[Math.floor(Math.random() * intros.length)] ?? "";
+  const stories = articles.map((article) =>
+    [
+      `<b><a href="${escapeHtml(article.url)}">${escapeHtml(article.title)}</a></b>`,
+      ...(article.description ? [escapeHtml(article.description)] : []),
+      `<i>${escapeHtml(article.source)}</i>`,
+    ].join("\n"),
+  );
 
-  articles.slice(0, 5).forEach((article, index) => {
-    lines.push(`${index + 1}. ${article.title}`);
-    if (article.description) {
-      lines.push(`   ${article.description}`);
-    }
-    lines.push(`   From: ${article.source}`);
-    lines.push(`   Read: ${article.url}`);
-    lines.push("");
-  });
-
-  return lines.join("\n").trim();
+  return [intro, ...stories].join("\n\n");
 }
 
-// Escapes legacy Telegram Markdown entity characters so untrusted text
-// (article titles/URLs from NewsAPI) can't break parse_mode: "Markdown".
-function escapeMarkdown(value: string): string {
-  return value.replace(/([_*`[])/g, "\\$1");
-}
-
-// Used by /test: a quick, DB-free sanity check of the news pipeline.
+// Used by /test: shows stories exactly as a channel post would.
 export function formatPreviewDigest(byCategory: Record<string, Article[]>): string {
-  const lines = ["🧪 **Live preview** (not posted to any channel)", ""];
+  const sections = CATEGORIES.filter(
+    (category) => (byCategory[category] ?? []).length > 0,
+  ).map((category) => formatNewsMessage(byCategory[category] ?? [], category));
 
-  for (const category of CATEGORIES) {
-    const articles = byCategory[category] ?? [];
-    const emoji = getCategoryEmoji(category);
-    lines.push(`${emoji} *${getCategoryLabel(category)}*`);
-
-    if (articles.length === 0) {
-      lines.push("   No articles available right now.");
-    } else {
-      articles.forEach((article, index) => {
-        lines.push(`   ${index + 1}. ${escapeMarkdown(article.title)}`);
-        lines.push(`      ${escapeMarkdown(article.url)}`);
-      });
-    }
-    lines.push("");
-  }
-
-  return lines.join("\n").trim();
+  return ["🧪 <i>Preview only, not posted to any channel</i>", ...sections].join(
+    "\n\n",
+  );
 }

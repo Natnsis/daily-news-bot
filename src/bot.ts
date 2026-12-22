@@ -130,8 +130,8 @@ bot.command("test", async (ctx) => {
 
   try {
     const [technology, general] = await Promise.all([
-      findArticlesToPost("technology", [], 2),
-      findArticlesToPost("general", [], 2),
+      findArticlesToPost("technology", [], 3),
+      findArticlesToPost("general", [], 3),
     ]);
 
     if (technology.length === 0 && general.length === 0) {
@@ -142,7 +142,7 @@ bot.command("test", async (ctx) => {
 
     const digest = formatPreviewDigest({ technology, general });
     await ctx.reply(digest, {
-      parse_mode: "Markdown",
+      parse_mode: "HTML",
       link_preview_options: { is_disabled: true },
     });
   } catch (err) {
@@ -438,6 +438,7 @@ async function triggerNewsPost(ctx: Context, channelId: string) {
 
   try {
     await ctx.telegram.sendMessage(channelId, message, {
+      parse_mode: "HTML",
       link_preview_options: { is_disabled: true },
     });
 

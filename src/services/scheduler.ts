@@ -85,7 +85,8 @@ export function startScheduler(bot: Telegraf<any>) {
 
           const message = formatNewsMessage(articles, category);
           
-          await bot.telegram.sendMessage(id, message, { 
+          await bot.telegram.sendMessage(id, message, {
+            parse_mode: 'HTML',
             link_preview_options: { is_disabled: true }
           });
           
