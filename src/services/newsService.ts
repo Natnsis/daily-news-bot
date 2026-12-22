@@ -215,8 +215,9 @@ export function formatNoNewsMessage(category: string, channelName: string): stri
   return `Nothing was posted to ${channelName} because NewsAPI had no unsent ${getCategoryLabel(category)} stories available right now.`;
 }
 
-// Article text is untrusted, so escape it for parse_mode: "HTML".
-function escapeHtml(value: string): string {
+// Escapes text we do not control (articles, channel names, timezones) for
+// parse_mode: "HTML".
+export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")

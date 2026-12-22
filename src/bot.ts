@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import { prisma } from "./lib/prisma.js";
 import { startScheduler } from "./services/scheduler.js";
 import {
+  escapeHtml,
   findArticlesToPost,
   formatNewsMessage,
   formatNoNewsMessage,
@@ -161,18 +162,18 @@ bot.command("status", async (ctx) => {
     return ctx.reply("No channels configured yet. Use /setup to add one.");
   }
 
-  const lines = ["📊 **Status Overview**", ""];
+  const lines = ["📊 <b>Status Overview</b>", ""];
   for (const config of configs) {
     lines.push(
-      `📺 **${config.name ?? config.id}** — ${config.isActive ? "✅ Active" : "⏸ Paused"}`,
+      `📺 <b>${escapeHtml(config.name ?? config.id)}</b> — ${config.isActive ? "✅ Active" : "⏸ Paused"}`,
       `   Categories: ${config.categories.map(getCategoryLabel).join(", ")}`,
-      `   Next post: ${getNextRunLabel(config)}`,
+      `   Next post: ${escapeHtml(getNextRunLabel(config))}`,
       `   Last posted: ${config.lastPostedAt ? DateTime.fromJSDate(config.lastPostedAt).setZone(config.timezone || "UTC").toFormat("yyyy-MM-dd HH:mm") : "never"}`,
       "",
     );
   }
 
-  ctx.reply(lines.join("\n"), { parse_mode: "Markdown" });
+  ctx.reply(lines.join("\n"), { parse_mode: "HTML" });
 });
 
 // Setup command
@@ -261,15 +262,15 @@ async function manageChannelPanel(ctx: Context, channelId: string) {
   }
 
   const message =
-    `⚙️ **Managing: ${config.name ?? config.id}**\n\n` +
+    `⚙️ <b>Managing: ${escapeHtml(config.name ?? config.id)}</b>\n\n` +
     `Categories: ${config.categories.map(getCategoryLabel).join(", ")}\n` +
     `Timing: ${config.isRandom ? "🎲 Random" : "🕒 " + config.scheduledTimes.join(", ")}\n` +
     `Frequency: ${config.postsPerDay} per day\n` +
-    `Next post: ${getNextRunLabel(config)}\n` +
+    `Next post: ${escapeHtml(getNextRunLabel(config))}\n` +
     `Status: ${config.isActive ? "✅ Active" : "⏸ Paused"}`;
 
   return ctx.editMessageText(message, {
-    parse_mode: "Markdown",
+    parse_mode: "HTML",
     ...Markup.inlineKeyboard([
       [Markup.button.callback("📢 Post Now", `trigger_post_${channelId}`)],
       [Markup.button.callback("📂 Change Categories", `edit_cat_${channelId}`)],
@@ -526,9 +527,9 @@ bot.on("message", async (ctx) => {
       }
       if (existing) {
         return ctx.reply(
-          `⚠️ **${existing.name ?? existing.id}** is already configured.\n\nWould you like to manage its settings instead?`,
+          `⚠️ <b>${escapeHtml(existing.name ?? existing.id)}</b> is already configured.\n\nWould you like to manage its settings instead?`,
           {
-            parse_mode: "Markdown",
+            parse_mode: "HTML",
             ...Markup.inlineKeyboard([
               [
                 Markup.button.callback(
@@ -578,9 +579,9 @@ bot.on("message", async (ctx) => {
       state.step = "AWAITING_CATEGORIES";
 
       ctx.reply(
-        `✅ Found channel: **${channelName || channelId}**\n\nSelect news categories:`,
+        `✅ Found channel: <b>${escapeHtml(channelName || channelId)}</b>\n\nSelect news categories:`,
         {
-          parse_mode: "Markdown",
+          parse_mode: "HTML",
           ...buildCategoryKeyboard(state.categories),
         },
       );
@@ -768,9 +769,9 @@ async function saveConfiguration(
 
     userStates.delete(userId);
     await ctx.reply(
-      `🎉 **Configuration saved!**\n\nChannel: ${state.channelName}\nCategories: ${categories.map(getCategoryLabel).join(", ")}\nTiming: ${state.isRandom ? "Randomly" : state.scheduledTimes.join(", ")} (${state.postsPerDay} per day)\n\nI will start posting news automatically — nothing else to do.`,
+      `🎉 <b>Configuration saved!</b>\n\nChannel: ${escapeHtml(state.channelName ?? channelId)}\nCategories: ${categories.map(getCategoryLabel).join(", ")}\nTiming: ${state.isRandom ? "Randomly" : state.scheduledTimes.join(", ")} (${state.postsPerDay} per day)\n\nI will start posting news automatically — nothing else to do.`,
       {
-        parse_mode: "Markdown",
+        parse_mode: "HTML",
         ...Markup.inlineKeyboard([
           [Markup.button.callback("📢 Post News Now", `trigger_post_${state.channelId}`)],
           [Markup.button.callback("⚙️ Manage Configuration", `manage_${state.channelId}`)]
