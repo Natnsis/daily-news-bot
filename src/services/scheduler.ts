@@ -1,4 +1,5 @@
 import cron from 'node-cron';
+import { createHash } from 'node:crypto';
 import {
   findArticlesToPost,
   formatNewsMessage,
@@ -46,29 +47,16 @@ export function startScheduler(bot: Telegraf<any>) {
       const localNow = now.setZone(timezone || 'UTC');
       const timeStr = localNow.toFormat('HH:mm');
 
-      // 1. Daily Random Time Generation
-      // If random is enabled and we haven't generated times yet today (or they are empty)
-      let currentScheduledTimes = [...scheduledTimes];
-      
-      // Reset/Generate random times if it's the start of the day and we are in random mode
-      // or if we have 0 times and are in random mode
-      const isNewDay = lastPostedAt ? localNow.startOf('day') > DateTime.fromJSDate(lastPostedAt).setZone(timezone || 'UTC').startOf('day') : true;
-
-      if (isRandom && (isNewDay || currentScheduledTimes.length === 0)) {
-        console.log(`Generating ${postsPerDay} random times for channel ${id}`);
-        currentScheduledTimes = generateRandomTimes(postsPerDay);
-        
-        await prisma.channelConfig.update({
-          where: { id },
-          data: { scheduledTimes: currentScheduledTimes }
-        });
-      }
+      // 1. Work out today's times. Random times are derived from the channel and
+      // local date, so they stay the same all day (and across restarts).
+      const currentScheduledTimes = isRandom
+        ? getRandomTimesForDay(id, localNow.toISODate() ?? '', postsPerDay)
+        : scheduledTimes;
 
       // 2. Check if we should post now
       if (currentScheduledTimes.includes(timeStr)) {
         // Prevent double posting in the same minute
-        if (lastPostedAt && DateTime.fromJSDate(lastPostedAt).toFormat('HH:mm') === timeStr && 
-            DateTime.fromJSDate(lastPostedAt).hasSame(localNow, 'day')) {
+        if (lastPostedAt && DateTime.fromJSDate(lastPostedAt).hasSame(now, 'minute')) {
           continue;
         }
 
@@ -126,17 +114,14 @@ export function startScheduler(bot: Telegraf<any>) {
   });
 }
 
-function generateRandomTimes(count: number): string[] {
-  const times: string[] = [];
-  for (let i = 0; i < count; i++) {
-    const hour = Math.floor(Math.random() * 24);
-    const minute = Math.floor(Math.random() * 60);
-    const time = `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
-    if (!times.includes(time)) {
-      times.push(time);
-    } else {
-      i--; // Retry
-    }
+export function getRandomTimesForDay(channelId: string, date: string, count: number): string[] {
+  const times = new Set<string>();
+  for (let i = 0; times.size < count; i++) {
+    const hash = createHash('sha256').update(`${channelId}:${date}:${i}`).digest();
+    const minuteOfDay = hash.readUInt32BE(0) % (24 * 60);
+    const hour = Math.floor(minuteOfDay / 60);
+    const minute = minuteOfDay % 60;
+    times.add(`${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`);
   }
-  return times.sort();
+  return [...times].sort();
 }

@@ -210,6 +210,23 @@ bot.command("config", async (ctx) => {
   );
 });
 
+// Runs before every per-channel action below: only the user who configured a
+// channel may view, change, post to, or delete it.
+bot.action(
+  /(?:manage|pause|resume|confirm_delete|delete_final|edit_cat|edit_time|trigger_post)_(.+)/,
+  async (ctx, next) => {
+    const channelId = (ctx.match as any)[1];
+    const config = await prisma.channelConfig.findUnique({
+      where: { id: channelId },
+      select: { ownerId: true },
+    });
+    if (!config || config.ownerId !== BigInt(ctx.from.id)) {
+      return ctx.answerCbQuery("❌ Channel not found, or it isn't yours.");
+    }
+    return next();
+  },
+);
+
 bot.action(/manage_(.+)/, async (ctx) => {
   const channelId = (ctx.match as any)[1];
   return manageChannelPanel(ctx, channelId);
@@ -501,6 +518,11 @@ bot.on("message", async (ctx) => {
       const existing = await prisma.channelConfig.findUnique({
         where: { id: channelId },
       });
+      if (existing && existing.ownerId !== BigInt(userId)) {
+        return ctx.reply(
+          "❌ That channel is already configured by another user.",
+        );
+      }
       if (existing) {
         return ctx.reply(
           `⚠️ **${existing.name ?? existing.id}** is already configured.\n\nWould you like to manage its settings instead?`,
@@ -533,6 +555,20 @@ bot.on("message", async (ctx) => {
       } catch (err) {
         return ctx.reply(
           "❌ I am not a member of that channel. Please add me as an administrator first.",
+        );
+      }
+
+      // The bot being an admin isn't enough: the requester must be one too,
+      // or anyone could claim a channel the bot has been added to.
+      try {
+        const requester = await ctx.telegram.getChatMember(channelId, userId);
+        if (!["creator", "administrator"].includes(requester.status)) {
+          return ctx.reply("❌ Only an admin of that channel can set it up.");
+        }
+      } catch (err) {
+        console.error("Requester admin check failed:", err);
+        return ctx.reply(
+          "❌ I couldn't verify that you're an admin of that channel. Please try again.",
         );
       }
 
@@ -694,6 +730,17 @@ async function saveConfiguration(
   const categories = getConfiguredCategories(state.categories);
 
   try {
+    // Another user may have claimed the channel while this wizard was open.
+    const existing = await prisma.channelConfig.findUnique({
+      where: { id: channelId },
+      select: { ownerId: true },
+    });
+    if (existing && existing.ownerId !== BigInt(userId)) {
+      userStates.delete(userId);
+      await ctx.reply("❌ That channel is already configured by another user.");
+      return;
+    }
+
     await prisma.channelConfig.upsert({
       where: { id: channelId },
       update: {
@@ -761,9 +808,10 @@ bot.catch((err, ctx) => {
 
 export function launchBot() {
   console.log("Attempting to launch Telegram bot...");
+  // With long polling, launch()'s promise only settles when the bot stops, so
+  // startup work has to go in the onLaunch callback rather than .then().
   bot
-    .launch()
-    .then(() => {
+    .launch(() => {
       console.log("Bot started successfully!");
       startScheduler(bot);
     })
