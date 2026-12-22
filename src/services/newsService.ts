@@ -91,7 +91,8 @@ function extractParagraphs(html: string): string[] {
     .map((match) =>
       normalizeText(
         decodeEntities(match[0].replace(/<[^>]+>/g, "")).replace(
-          /[\u200b-\u200d\u2060\ufeff]/g,
+          // Zero-width characters, and BBC's screen-reader label on links.
+          /[\u200b-\u200d\u2060\ufeff]|, external\b/g,
           "",
         ),
       ),
