@@ -130,8 +130,8 @@ bot.command("test", async (ctx) => {
 
   try {
     const [technology, general] = await Promise.all([
-      findArticlesToPost("technology", [], 3),
-      findArticlesToPost("general", [], 3),
+      findArticlesToPost("technology", [], 2),
+      findArticlesToPost("general", [], 2),
     ]);
 
     if (technology.length === 0 && general.length === 0) {

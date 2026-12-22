@@ -24,6 +24,7 @@ const UNWANTED_URL = /\/sports?\//i;
 export interface Article {
   title: string;
   description: string;
+  detail?: string;
   url: string;
   source: string;
   publishedAt: string;
@@ -63,7 +64,80 @@ export async function findArticlesToPost(
       if (article && selected.length < desiredCount) selected.push(article);
     }
   }
-  return selected;
+  return Promise.all(selected.map(addDetail));
+}
+
+const MAX_DETAIL_LENGTH = 420;
+const BOILERPLATE =
+  /^(watch|image|listen|read more|related)\b|posts from this (topic|author)|originally appeared|original version of this story|newsletter|sign up|subscribe|cookies|if you buy something|all rights reserved/i;
+
+function decodeEntities(value: string): string {
+  const named: Record<string, string> = {
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+    rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", mdash: "—", ndash: "–", hellip: "…",
+  };
+  return value.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (match, code: string) => {
+    if (code[0] !== "#") return named[code.toLowerCase()] ?? match;
+    const point = /^#x/i.test(code)
+      ? parseInt(code.slice(2), 16)
+      : parseInt(code.slice(1), 10);
+    return point <= 0x10ffff ? String.fromCodePoint(point) : match;
+  });
+}
+
+function extractParagraphs(html: string): string[] {
+  const clean = html.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "");
+  return [...clean.matchAll(/<p[\s>][\s\S]*?<\/p>/gi)]
+    .map((match) =>
+      normalizeText(
+        decodeEntities(match[0].replace(/<[^>]+>/g, "")).replace(
+          /[\u200b-\u200d\u2060\ufeff]/g,
+          "",
+        ),
+      ),
+    )
+    .filter((text) => text.length >= 60 && /[.!?]["”’']?$/.test(text))
+    .filter((text) => !BOILERPLATE.test(text));
+}
+
+function getWords(value: string): Set<string> {
+  return new Set(value.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []);
+}
+
+// True when most of the shorter text's words already appear in the other.
+function isRepeat(a: string, b: string): boolean {
+  const [small, large] = [getWords(a), getWords(b)].sort((x, y) => x.size - y.size);
+  if (!small || !large || small.size === 0) return false;
+  return [...small].filter((word) => large.has(word)).length / small.size > 0.6;
+}
+
+// NewsAPI only supplies a one-line description, so add a short excerpt (whole
+// sentences only) from the opening of the article itself.
+async function addDetail(article: Article): Promise<Article> {
+  try {
+    const { data } = await axios.get<string>(article.url, {
+      timeout: 10_000,
+      maxContentLength: 5_000_000,
+      responseType: "text",
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+
+    let detail = "";
+    for (const paragraph of extractParagraphs(data).slice(0, 5)) {
+      // Only skip repeats at the start: a gap later on could orphan a quote.
+      if (!detail && isRepeat(paragraph, article.description)) continue;
+      const sentences = paragraph.split(/(?<=[.!?]["”’']?)\s+(?=["“‘']?\p{Lu})/u);
+      for (const sentence of sentences) {
+        const next = detail ? `${detail} ${sentence}` : sentence;
+        if (next.length > MAX_DETAIL_LENGTH) return { ...article, detail };
+        detail = next;
+      }
+    }
+    return { ...article, detail };
+  } catch (error: any) {
+    console.warn(`No extra detail for ${article.url}:`, error.message);
+    return article;
+  }
 }
 
 function normalizeText(value: string | null | undefined): string {
@@ -173,6 +247,7 @@ export function formatNewsMessage(articles: Article[], category: string): string
     [
       `<b><a href="${escapeHtml(article.url)}">${escapeHtml(article.title)}</a></b>`,
       ...(article.description ? [escapeHtml(article.description)] : []),
+      ...(article.detail ? ["", escapeHtml(article.detail), ""] : []),
       `<i>${escapeHtml(article.source)}</i>`,
     ].join("\n"),
   );
