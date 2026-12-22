@@ -1,6 +1,7 @@
 import type { Telegram } from "telegraf";
 import { prisma } from "../lib/prisma.js";
 import {
+  escapeHtml,
   findArticlesToPost,
   formatNewsMessage,
   getAvailableCategories,
@@ -8,6 +9,26 @@ import {
 } from "./newsService.js";
 
 const HISTORY_LIMIT = 200;
+
+// Optional sign-off per channel, as JSON: {"-1001234567890": "@mychannel"}.
+// Telegram doesn't let a separate watermark bot edit posts made by this bot.
+function loadWatermarks(): Record<string, unknown> {
+  try {
+    return JSON.parse(process.env.CHANNEL_WATERMARKS || "{}") ?? {};
+  } catch {
+    console.error("CHANNEL_WATERMARKS is not valid JSON; posting without watermarks.");
+    return {};
+  }
+}
+const watermarks = loadWatermarks();
+
+function addWatermark(message: string, channelId: string): string {
+  const watermark = watermarks[channelId];
+  return typeof watermark === "string" && watermark
+    ? `${message}\n\n${escapeHtml(watermark)}`
+    : message;
+}
+
 const postingChannels = new Set<string>();
 
 export type PostResult =
@@ -53,7 +74,7 @@ export async function postNews(
           ].slice(-HISTORY_LIMIT),
         },
       });
-      await telegram.sendMessage(channelId, formatNewsMessage(articles, category), {
+      await telegram.sendMessage(channelId, addWatermark(formatNewsMessage(articles, category), channelId), {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
       });

@@ -52,6 +52,7 @@ npm run dev              # tsx watch mode
 | `DATABASE_URL` | Pooled Neon Postgres connection string |
 | `DATABASE_URL_UNPOOLED` | Direct (non-pooled) connection string — only needed for Prisma migrations on some setups |
 | `DEFAULT_TIMEZONE` | IANA timezone used for new channels (default `UTC`) |
+| `CHANNEL_WATERMARKS` | Optional JSON of channel ID to text added at the end of its posts, e.g. `{"-1001234567890":"@mychannel"}` |
 | `PORT` | HTTP port for the health-check server (default `3000`) |
 
 **Never commit `.env`.** It's already covered by `.gitignore`. If a token or key is ever pasted somewhere public (chat, issue, etc.), rotate it — regenerate the bot token via @BotFather's `/revoke`, and roll the NewsAPI key from your NewsAPI dashboard.
