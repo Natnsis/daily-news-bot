@@ -5,13 +5,14 @@ import { startScheduler } from "./services/scheduler.js";
 import {
   escapeHtml,
   findArticlesToPost,
-  formatNewsMessage,
   formatNoNewsMessage,
   formatPreviewDigest,
   getAvailableCategories,
   getCategoryEmoji,
   getCategoryLabel,
+  toHistoryEntry,
 } from "./services/newsService.js";
+import { postNews } from "./services/poster.js";
 import { DateTime } from "luxon";
 import { formatBugReport } from "./lib/errorReport.js";
 
@@ -58,15 +59,6 @@ function getConfiguredCategories(categories: string[]): string[] {
   const allowed = new Set(getAvailableCategories());
   const filtered = categories.filter((category) => allowed.has(category));
   return filtered.length > 0 ? filtered : ["general"];
-}
-
-function selectCategory(categories: string[]): string {
-  const configuredCategories = getConfiguredCategories(categories);
-  return (
-    configuredCategories[
-      Math.floor(Math.random() * configuredCategories.length)
-    ] ?? "general"
-  );
 }
 
 function buildCategoryKeyboard(selectedCategories: string[]) {
@@ -123,6 +115,9 @@ bot.command("cancel", (ctx) => {
   }
 });
 
+// Stories each user has already previewed, so repeated /test runs show new ones.
+const previewHistory = new Map<number, string[]>();
+
 // Live preview of the news pipeline — no DB, no saved channels involved.
 bot.command("test", async (ctx) => {
   await ctx.reply(
@@ -130,10 +125,29 @@ bot.command("test", async (ctx) => {
   );
 
   try {
-    const [technology, general] = await Promise.all([
-      findArticlesToPost("technology", [], 2),
-      findArticlesToPost("general", [], 2),
-    ]);
+    const userId = ctx.from.id;
+    const loadPreview = async (seen: string[]) => {
+      const technology = await findArticlesToPost("technology", seen, 2);
+      const history = [...seen, ...technology.map(toHistoryEntry)];
+      const general = await findArticlesToPost("general", history, 2);
+      return {
+        technology,
+        general,
+        history: [...history, ...general.map(toHistoryEntry)],
+      };
+    };
+
+    const seen = previewHistory.get(userId) ?? [];
+    let preview = await loadPreview(seen);
+    // Every current story has been previewed: start again from the top.
+    if (
+      seen.length > 0 &&
+      preview.technology.length + preview.general.length === 0
+    ) {
+      preview = await loadPreview([]);
+    }
+    const { technology, general, history } = preview;
+    previewHistory.set(userId, history);
 
     if (technology.length === 0 && general.length === 0) {
       return ctx.reply(
@@ -416,53 +430,36 @@ bot.action("setup_new", async (ctx) => {
 });
 
 async function triggerNewsPost(ctx: Context, channelId: string) {
-  const config = (await prisma.channelConfig.findUnique({
+  // Answer straight away: fetching stories can outlast Telegram's button timeout.
+  await ctx.answerCbQuery("Finding fresh stories...");
+
+  const config = await prisma.channelConfig.findUnique({
     where: { id: channelId },
-  })) as StoredChannelConfig | null;
-  if (!config) {
-    return ctx.reply("❌ Configuration not found.");
-  }
-
-  const category = selectCategory(config.categories);
-  const articles = await findArticlesToPost(category, config.sentArticleUrls ?? []);
-
-  if (articles.length === 0) {
-    const noNewsMessage = formatNoNewsMessage(category, config.name ?? config.id);
-    if (ctx.callbackQuery) {
-      await ctx.answerCbQuery("No news found. Nothing was posted.");
-    }
-    await ctx.reply(noNewsMessage);
-    return;
-  }
-
-  const message = formatNewsMessage(articles, category);
+    select: { name: true },
+  });
+  const name = config?.name ?? channelId;
 
   try {
-    await ctx.telegram.sendMessage(channelId, message, {
-      parse_mode: "HTML",
-      link_preview_options: { is_disabled: true },
-    });
-
-    await prisma.channelConfig.update({
-      where: { id: channelId },
-      data: {
-        lastPostedAt: new Date(),
-        sentArticleUrls: [
-          ...new Set([...(config.sentArticleUrls ?? []), ...articles.map((article) => article.url)]),
-        ].slice(-200),
-      },
-    });
-
-    if (ctx.callbackQuery) {
-      await ctx.answerCbQuery("News posted!");
+    const result = await postNews(ctx.telegram, channelId);
+    switch (result.status) {
+      case "posted":
+        await ctx.reply(
+          `Posted ${result.count} stor${result.count === 1 ? "y" : "ies"} to ${name}.`,
+        );
+        break;
+      case "no-news":
+        await ctx.reply(formatNoNewsMessage(result.category, name));
+        break;
+      case "busy":
+        await ctx.reply("⏳ A post to that channel is already on its way.");
+        break;
+      case "missing":
+        await ctx.reply("❌ Configuration not found.");
+        break;
     }
-    await ctx.reply(`Posted ${articles.length} stor${articles.length === 1 ? "y" : "ies"} to ${config.name ?? config.id}.`);
   } catch (err: any) {
-    const errorMsg = `❌ Failed to post news: ${err.message}`;
-    if (ctx.callbackQuery) {
-      await ctx.answerCbQuery(errorMsg);
-    }
-    await ctx.reply(errorMsg);
+    console.error(`Post Now failed for ${channelId}:`, err);
+    await ctx.reply(`❌ Failed to post news: ${err.message}`);
   }
 }
 

@@ -1,10 +1,7 @@
 import cron from 'node-cron';
 import { createHash } from 'node:crypto';
-import {
-  findArticlesToPost,
-  formatNewsMessage,
-  formatNoNewsMessage,
-} from './newsService.js';
+import { formatNoNewsMessage } from './newsService.js';
+import { postNews } from './poster.js';
 import { DateTime } from 'luxon';
 import { Telegraf } from 'telegraf';
 import { prisma } from '../lib/prisma.js';
@@ -15,7 +12,6 @@ interface StoredChannelConfig {
   name: string | null;
   ownerId: bigint;
   categories: string[];
-  sentArticleUrls?: string[];
   scheduledTimes: string[];
   postsPerDay: number;
   isRandom: boolean;
@@ -40,9 +36,7 @@ export function startScheduler(bot: Telegraf<any>) {
         isRandom,
         postsPerDay,
         timezone,
-        categories,
         lastPostedAt,
-        sentArticleUrls,
       } = channel;
       const localNow = now.setZone(timezone || 'UTC');
       const timeStr = localNow.toFormat('HH:mm');
@@ -62,43 +56,17 @@ export function startScheduler(bot: Telegraf<any>) {
 
         console.log(`Posting news to channel ${id} at ${timeStr}`);
         
-        const availableCategories = categories.length > 0 ? categories : ['general'];
-        const category =
-          availableCategories[Math.floor(Math.random() * availableCategories.length)] ||
-          'general';
-
         try {
-          const articles = await findArticlesToPost(
-            category,
-            sentArticleUrls ?? [],
-          );
+          const result = await postNews(bot.telegram, id);
 
-          if (articles.length === 0) {
+          if (result.status === 'no-news') {
             await bot.telegram.sendMessage(
               channel.ownerId.toString(),
-              formatNoNewsMessage(category, channel.name ?? channel.id),
+              formatNoNewsMessage(result.category, channel.name ?? channel.id),
             ).catch((dmError: any) => {
               console.error(`Failed to send no-news DM to owner ${channel.ownerId}:`, dmError.message);
             });
-            continue;
           }
-
-          const message = formatNewsMessage(articles, category);
-          
-          await bot.telegram.sendMessage(id, message, {
-            parse_mode: 'HTML',
-            link_preview_options: { is_disabled: true }
-          });
-          
-          await (prisma.channelConfig as any).update({
-            where: { id },
-            data: {
-              lastPostedAt: new Date(),
-              sentArticleUrls: [
-                ...new Set([...(sentArticleUrls ?? []), ...articles.map((article) => article.url)]),
-              ].slice(-200),
-            }
-          });
         } catch (err) {
           console.error(`Failed to post to channel ${id}:`, err);
           await bot.telegram

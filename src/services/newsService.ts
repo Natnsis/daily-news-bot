@@ -30,25 +30,70 @@ export interface Article {
   publishedAt: string;
 }
 
+const COMMON_WORDS = new Set(
+  "says said after over with from into that this what when have been will their about more than amid news latest live update updates report reports".split(" "),
+);
+
+// Outlets add tracking parameters or fragments; the page itself is the same.
+function getUrlKey(url: string): string {
+  return url
+    .replace(/[?#].*$/, "")
+    .replace(/^https?:\/\/(www\.)?/i, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+// Significant headline words, cut to 5 letters so "trained" matches "training".
+function getStoryWords(title: string): Set<string> {
+  const words = title.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [];
+  return new Set(
+    words.filter((word) => !COMMON_WORDS.has(word)).map((word) => word.slice(0, 5)),
+  );
+}
+
+function isSameStory(a: Set<string>, b: Set<string>): boolean {
+  const shared = [...a].filter((word) => b.has(word)).length;
+  return shared >= 3 && shared / Math.min(a.size, b.size) >= 0.5;
+}
+
+// History entries are "<url>#<headline words>", so a story can be recognised
+// later even when another outlet covers it. Older entries are plain URLs.
+export function toHistoryEntry(article: Article): string {
+  const url = article.url.replace(/#.*$/, "");
+  return `${url}#${[...getStoryWords(article.title)].join("-")}`;
+}
+
+function getHistoryWords(entry: string): Set<string> {
+  const [url = "", words] = entry.split("#");
+  if (words) return new Set(words.split("-"));
+  // Plain URL: most outlets put the headline in the last part of the path.
+  return getStoryWords(getUrlKey(url).split("/").pop() ?? "");
+}
+
 export async function findArticlesToPost(
   category: string,
-  sentArticleUrls: string[],
+  history: string[],
   desiredCount = 3,
 ): Promise<Article[]> {
-  const seenUrls = new Set(sentArticleUrls);
+  const seenUrls = new Set(history.map(getUrlKey));
+  const seenStories = history.map(getHistoryWords);
   const bySource = new Map<string, Article[]>();
 
   for (const article of await fetchTopHeadlines(category)) {
+    const urlKey = getUrlKey(article.url);
+    const words = getStoryWords(article.title);
     const age = Date.now() - Date.parse(article.publishedAt);
     if (
-      seenUrls.has(article.url) ||
+      seenUrls.has(urlKey) ||
+      seenStories.some((seen) => isSameStory(seen, words)) ||
       !(age <= MAX_ARTICLE_AGE_MS) ||
       UNWANTED_TITLE.test(article.title) ||
       UNWANTED_URL.test(article.url)
     ) {
       continue;
     }
-    seenUrls.add(article.url);
+    seenUrls.add(urlKey);
+    seenStories.push(words);
     bySource.set(article.source, [
       ...(bySource.get(article.source) ?? []),
       article,
